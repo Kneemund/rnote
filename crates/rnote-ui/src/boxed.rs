@@ -1,4 +1,5 @@
 // Imports
+use crate::shortcuts::Accel;
 use gtk4::glib;
 use rnote_engine::WidgetFlags;
 
@@ -23,3 +24,7 @@ impl WidgetFlagsBoxed {
         self.0
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, glib::Boxed)]
+#[boxed_type(name = "ShortcutAccelsBoxed")]
+pub(crate) struct ShortcutAccelsBoxed(pub(crate) Vec<Accel>);
