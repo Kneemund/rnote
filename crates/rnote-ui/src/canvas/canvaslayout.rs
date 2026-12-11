@@ -77,6 +77,8 @@ mod imp {
             let _ = canvas.engine_mut().camera_set_size(new_size);
             let _ = canvas.engine_mut().camera_set_offset(offset);
 
+            canvas.update_im_cursor_location();
+
             // Calculate new viewport from the updated camera state
             let old_viewport = self.old_viewport.get();
             let new_viewport = canvas.engine_ref().camera.viewport();

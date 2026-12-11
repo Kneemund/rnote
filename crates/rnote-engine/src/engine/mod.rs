@@ -21,7 +21,7 @@ pub use strokecontent::{LayeredStroke, StrokeContent};
 use crate::Image;
 use crate::document::Layout;
 use crate::pens::PenMode;
-use crate::pens::{Pen, PenStyle};
+use crate::pens::{Pen, PenStyle, Preedit};
 use crate::store::StrokeKey;
 use crate::store::render_comp::{self, RenderCompState};
 use crate::strokes::content::GeneratedContentImages;
@@ -497,6 +497,16 @@ impl Engine {
     ) -> (EventPropagation, WidgetFlags) {
         self.penholder
             .handle_pressed_shortcut_key(shortcut_key, now, &mut engine_view_mut!(self))
+    }
+
+    /// Set the IM preedit of the typewriter.
+    pub fn set_preedit(&mut self, preedit: Option<Preedit>) -> WidgetFlags {
+        self.penholder.set_preedit(preedit)
+    }
+
+    /// The rect of the typewriter caret on the document.
+    pub fn caret_rect_on_doc(&self) -> Option<Aabb> {
+        self.penholder.caret_rect_on_doc(&engine_view!(self))
     }
 
     /// Change the pen style.

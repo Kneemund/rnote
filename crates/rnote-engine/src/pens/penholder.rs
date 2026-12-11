@@ -7,7 +7,10 @@ use super::{
 use crate::DrawableOnDoc;
 use crate::camera::NudgeDirection;
 use crate::engine::{EngineView, EngineViewMut};
+use crate::pens::Preedit;
 use crate::pens::shortcuts::ShortcutAction;
+#[cfg(feature = "ui")]
+use crate::store::StrokeKey;
 use crate::widgetflags::WidgetFlags;
 use futures::channel::oneshot;
 use p2d::bounding_volume::Aabb;
@@ -98,6 +101,30 @@ impl PenHolder {
         match &self.current_pen {
             Pen::Typewriter(t) => t.is_handling_text_input(),
             _ => false,
+        }
+    }
+
+    /// Set the IM preedit of the typewriter.
+    pub(crate) fn set_preedit(&mut self, preedit: Option<Preedit>) -> WidgetFlags {
+        match &mut self.current_pen {
+            Pen::Typewriter(t) => t.set_preedit(preedit),
+            _ => WidgetFlags::default(),
+        }
+    }
+
+    /// The typewriter caret rect on the document.
+    pub(crate) fn caret_rect_on_doc(&self, engine_view: &EngineView) -> Option<Aabb> {
+        match &self.current_pen {
+            Pen::Typewriter(t) => t.caret_rect_on_doc(engine_view),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "ui")]
+    pub(crate) fn session_stroke_key(&self) -> Option<StrokeKey> {
+        match &self.current_pen {
+            Pen::Typewriter(t) => t.session_stroke_key(),
+            _ => None,
         }
     }
 

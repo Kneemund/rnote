@@ -177,9 +177,14 @@ impl Engine {
 
         self.draw_document_shadow_to_gtk_snapshot(snapshot);
 
-        let (non_highlighter_keys, highlighter_keys) = self
+        let (mut non_highlighter_keys, mut highlighter_keys) = self
             .store
             .stroke_keys_as_rendered_intersecting_bounds_partitioned(viewport);
+
+        if let Some(session_key) = self.penholder.session_stroke_key() {
+            non_highlighter_keys.retain(|&key| key != session_key);
+            highlighter_keys.retain(|&key| key != session_key);
+        }
 
         // push clip
         snapshot.push_clip(&graphene::Rect::from_p2d_aabb(doc_bounds));

@@ -9,7 +9,7 @@ use crate::engine::{EngineTask, EngineView, EngineViewMut};
 use crate::store::StrokeKey;
 use crate::strokes::textstroke::{RangedTextAttribute, TextAttribute, TextStyle};
 use crate::strokes::{Stroke, TextStroke};
-use crate::{Camera, DrawableOnDoc, WidgetFlags};
+use crate::{Camera, Drawable, DrawableOnDoc, WidgetFlags};
 use futures::channel::oneshot;
 use p2d::bounding_volume::{Aabb, BoundingVolume};
 use p2d::glamx::DAffine2;
@@ -17,10 +17,11 @@ use p2d::math::Vector2;
 use piet::RenderContext;
 use rnote_compose::EventResult;
 use rnote_compose::color;
-use rnote_compose::ext::{AabbExt, Vector2Ext};
+use rnote_compose::ext::{AabbExt, DAffine2Ext, Vector2Ext};
 use rnote_compose::penevent::{PenEvent, PenProgress, PenState};
 use rnote_compose::shapes::Shapeable;
 use rnote_compose::style::indicators;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 use tracing::error;
@@ -74,12 +75,27 @@ pub(super) enum TypewriterState {
     },
 }
 
+/// An in-flight IM composition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Preedit {
+    pub text: String,
+    /// Byte offset of the composing caret within `text`.
+    pub caret: usize,
+}
+
+/// The stroke and caret displayed for the active editing session.
+struct SessionStroke<'a> {
+    stroke: Cow<'a, TextStroke>,
+    caret: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Typewriter {
     state: TypewriterState,
     pos: Option<Vector2>,
     blink_task_handle: Option<crate::tasks::PeriodicTaskHandle>,
     cursor_visible: bool,
+    preedit: Option<Preedit>,
 }
 
 impl Default for Typewriter {
@@ -89,6 +105,7 @@ impl Default for Typewriter {
             pos: None,
             blink_task_handle: None,
             cursor_visible: true,
+            preedit: None,
         }
     }
 }
@@ -99,39 +116,44 @@ impl DrawableOnDoc for Typewriter {
 
         match &self.state {
             TypewriterState::Idle => None,
-            TypewriterState::Start(pos) => Some(Aabb::new(
-                *pos,
-                pos + Vector2::new(
-                    Self::STATE_START_TEXT_WIDTH,
-                    engine_view
-                        .config
-                        .pens_config
-                        .typewriter_config
-                        .text_style
-                        .font_size,
-                ),
-            )),
-            TypewriterState::Modifying { stroke_key, .. } => {
-                if let Some(Stroke::TextStroke(textstroke)) =
-                    engine_view.store.get_stroke_ref(*stroke_key)
-                {
-                    let text_rect = Self::text_rect_bounds(
+            TypewriterState::Start(pos) => {
+                if let Some(session) = self.session_stroke(engine_view) {
+                    Some(Self::text_rect_bounds(
                         engine_view
                             .config
                             .pens_config
                             .typewriter_config
                             .text_width(),
-                        textstroke,
-                    );
-                    let typewriter_bounds = text_rect.extend_by(
-                        Self::TRANSLATE_NODE_SIZE.maxs(&Self::ADJUST_TEXT_WIDTH_NODE_SIZE)
-                            / total_zoom,
-                    );
-
-                    Some(typewriter_bounds)
+                        session.stroke.as_ref(),
+                    ))
                 } else {
-                    None
+                    Some(Aabb::new(
+                        *pos,
+                        pos + Vector2::new(
+                            Self::STATE_START_TEXT_WIDTH,
+                            engine_view
+                                .config
+                                .pens_config
+                                .typewriter_config
+                                .text_style
+                                .font_size,
+                        ),
+                    ))
                 }
+            }
+            TypewriterState::Modifying { .. } => {
+                let session = self.session_stroke(engine_view)?;
+                let text_rect = Self::text_rect_bounds(
+                    engine_view
+                        .config
+                        .pens_config
+                        .typewriter_config
+                        .text_width(),
+                    session.stroke.as_ref(),
+                );
+                Some(text_rect.extend_by(
+                    Self::TRANSLATE_NODE_SIZE.maxs(&Self::ADJUST_TEXT_WIDTH_NODE_SIZE) / total_zoom,
+                ))
             }
         }
     }
@@ -157,7 +179,28 @@ impl DrawableOnDoc for Typewriter {
         match &self.state {
             TypewriterState::Idle => {}
             TypewriterState::Start(pos) => {
-                if let Some(bounds) = self.bounds_on_doc(engine_view) {
+                if let Some(session) = self.session_stroke(engine_view) {
+                    let stroke = session.stroke.as_ref();
+                    let text_width = engine_view
+                        .config
+                        .pens_config
+                        .typewriter_config
+                        .text_width();
+                    let text_bounds = Self::text_rect_bounds(text_width, stroke);
+
+                    stroke.draw(cx, engine_view.camera.image_scale())?;
+                    draw_text_outline(cx, text_bounds);
+
+                    if self.cursor_visible {
+                        stroke.text_style.draw_cursor(
+                            cx,
+                            stroke.text.clone(),
+                            &GraphemeCursor::new(session.caret, stroke.text.len(), true),
+                            &stroke.affine,
+                            engine_view.camera,
+                        )?;
+                    }
+                } else if let Some(bounds) = self.bounds_on_doc(engine_view) {
                     // Draw the initial outline
                     draw_text_outline(cx, bounds);
 
@@ -182,45 +225,47 @@ impl DrawableOnDoc for Typewriter {
             }
             TypewriterState::Modifying {
                 modify_state,
-                stroke_key,
                 cursor,
                 ..
             } => {
-                if let Some(Stroke::TextStroke(textstroke)) =
-                    engine_view.store.get_stroke_ref(*stroke_key)
-                {
+                if let Some(session) = self.session_stroke(engine_view) {
+                    let stroke = session.stroke.as_ref();
+
                     let text_width = engine_view
                         .config
                         .pens_config
                         .typewriter_config
                         .text_width();
-                    let text_bounds = Self::text_rect_bounds(text_width, textstroke);
+                    let text_bounds = Self::text_rect_bounds(text_width, stroke);
+
+                    stroke.draw(cx, engine_view.camera.image_scale())?;
 
                     // Draw text outline
                     draw_text_outline(cx, text_bounds);
 
                     // Draw the text selection
-                    if let ModifyState::Selecting {
-                        selection_cursor, ..
-                    } = modify_state
+                    if self.preedit.is_none()
+                        && let ModifyState::Selecting {
+                            selection_cursor, ..
+                        } = modify_state
                     {
-                        textstroke.text_style.draw_text_selection(
+                        stroke.text_style.draw_text_selection(
                             cx,
-                            textstroke.text.clone(),
+                            stroke.text.clone(),
                             cursor,
                             selection_cursor,
-                            &textstroke.affine,
+                            &stroke.affine,
                             engine_view.camera,
                         );
                     }
 
                     // Draw the cursor
                     if self.cursor_visible {
-                        textstroke.text_style.draw_cursor(
+                        stroke.text_style.draw_cursor(
                             cx,
-                            textstroke.text.clone(),
-                            cursor,
-                            &textstroke.affine,
+                            stroke.text.clone(),
+                            &GraphemeCursor::new(session.caret, stroke.text.len(), true),
+                            &stroke.affine,
                             engine_view.camera,
                         )?;
                     }
@@ -261,33 +306,35 @@ impl DrawableOnDoc for Typewriter {
                     );
 
                     // Draw the translate Node
-                    if let Some(typewriter_bounds) = self.bounds_on_doc(engine_view) {
-                        let translate_node_bounds =
-                            Self::translate_node_bounds(typewriter_bounds, engine_view.camera);
-                        let translate_node_state = match modify_state {
-                            ModifyState::Translating { .. } => PenState::Down,
-                            ModifyState::Idle | ModifyState::Selecting { .. } => {
-                                if let Some(pos) = self.pos {
-                                    if translate_node_bounds.contains_local_point(pos) {
-                                        PenState::Proximity
-                                    } else {
-                                        PenState::Up
-                                    }
+                    let typewriter_bounds = text_bounds.extend_by(
+                        Self::TRANSLATE_NODE_SIZE.maxs(&Self::ADJUST_TEXT_WIDTH_NODE_SIZE)
+                            / total_zoom,
+                    );
+                    let translate_node_bounds =
+                        Self::translate_node_bounds(typewriter_bounds, engine_view.camera);
+                    let translate_node_state = match modify_state {
+                        ModifyState::Translating { .. } => PenState::Down,
+                        ModifyState::Idle | ModifyState::Selecting { .. } => {
+                            if let Some(pos) = self.pos {
+                                if translate_node_bounds.contains_local_point(pos) {
+                                    PenState::Proximity
                                 } else {
                                     PenState::Up
                                 }
+                            } else {
+                                PenState::Up
                             }
-                            _ => PenState::Up,
-                        };
+                        }
+                        _ => PenState::Up,
+                    };
 
-                        indicators::draw_rectangular_node(
-                            cx,
-                            translate_node_state,
-                            translate_node_bounds,
-                            total_zoom,
-                            piet::Color::from(engine_view.document.config.background.color),
-                        );
-                    }
+                    indicators::draw_rectangular_node(
+                        cx,
+                        translate_node_state,
+                        translate_node_bounds,
+                        total_zoom,
+                        piet::Color::from(engine_view.document.config.background.color),
+                    );
                 }
             }
         }
@@ -610,6 +657,174 @@ impl Typewriter {
         !matches!(self.state, TypewriterState::Idle)
     }
 
+    /// Set the in-flight IM preedit. Display-only; the stored stroke is not
+    /// modified.
+    pub(crate) fn set_preedit(&mut self, preedit: Option<Preedit>) -> WidgetFlags {
+        let mut widget_flags = WidgetFlags::default();
+
+        if matches!(self.state, TypewriterState::Idle) {
+            return widget_flags;
+        }
+
+        if self.preedit == preedit {
+            return widget_flags;
+        }
+
+        self.preedit = preedit;
+        self.reset_blink();
+        widget_flags.redraw = true;
+
+        widget_flags
+    }
+
+    /// Start a new text editing session with `text` at the current or given
+    /// position.
+    fn start_modifying(
+        &mut self,
+        text: String,
+        idle_pos: Option<Vector2>,
+        engine_view: &mut EngineViewMut,
+    ) -> WidgetFlags {
+        let mut widget_flags = WidgetFlags::default();
+
+        let pos = match &self.state {
+            TypewriterState::Start(pos) => *pos,
+            TypewriterState::Idle => match idle_pos {
+                Some(pos) => pos,
+                None => return widget_flags,
+            },
+            TypewriterState::Modifying { .. } => return widget_flags,
+        };
+
+        self.preedit = None;
+
+        let typewriter_config = &engine_view.config.pens_config.typewriter_config;
+        let mut text_style = typewriter_config.text_style.clone();
+        text_style.ranged_text_attributes.clear();
+        text_style.set_max_width(Some(typewriter_config.text_width()));
+
+        let textstroke = TextStroke::new(text, pos, text_style);
+        let cursor = GraphemeCursor::new(textstroke.text.len(), textstroke.text.len(), true);
+
+        let stroke_key = engine_view
+            .store
+            .insert_stroke(Stroke::TextStroke(textstroke), None);
+        engine_view.store.regenerate_rendering_for_stroke(
+            stroke_key,
+            engine_view.camera.viewport(),
+            engine_view.camera.image_scale(),
+        );
+
+        self.state = TypewriterState::Modifying {
+            modify_state: ModifyState::Idle,
+            stroke_key,
+            cursor,
+            pen_down: false,
+        };
+
+        widget_flags |= engine_view.store.record(Instant::now());
+        widget_flags |= engine_view
+            .document
+            .resize_autoexpand(engine_view.store, engine_view.camera);
+        widget_flags.store_modified = true;
+        widget_flags.resize = true;
+
+        widget_flags
+    }
+
+    /// The stroke and caret to display for the active session.
+    fn session_stroke<'a>(&'a self, engine_view: &'a EngineView) -> Option<SessionStroke<'a>> {
+        let typewriter_config = &engine_view.config.pens_config.typewriter_config;
+
+        match &self.state {
+            TypewriterState::Idle => None,
+            TypewriterState::Start(pos) => {
+                let preedit = self.preedit.as_ref()?;
+
+                let mut text_style = typewriter_config.text_style.clone();
+                text_style.ranged_text_attributes.clear();
+                text_style.set_max_width(Some(typewriter_config.text_width()));
+
+                let mut stroke = TextStroke::new(preedit.text.clone(), *pos, text_style);
+                stroke
+                    .text_style
+                    .ranged_text_attributes
+                    .push(RangedTextAttribute {
+                        range: 0..stroke.text.len(),
+                        attribute: TextAttribute::Underline(true),
+                    });
+
+                Some(SessionStroke {
+                    caret: preedit.caret.min(stroke.text.len()),
+                    stroke: Cow::Owned(stroke),
+                })
+            }
+            TypewriterState::Modifying {
+                stroke_key, cursor, ..
+            } => {
+                let Some(Stroke::TextStroke(textstroke)) =
+                    engine_view.store.get_stroke_ref(*stroke_key)
+                else {
+                    return None;
+                };
+
+                match &self.preedit {
+                    Some(preedit) => {
+                        let (stroke, caret) = textstroke.displayed_with_preedit(
+                            preedit.text.as_str(),
+                            preedit.caret,
+                            cursor.cur_cursor(),
+                            self.selection_range().map(|(range, _)| range),
+                        );
+                        Some(SessionStroke {
+                            stroke: Cow::Owned(stroke),
+                            caret,
+                        })
+                    }
+                    None => Some(SessionStroke {
+                        stroke: Cow::Borrowed(textstroke),
+                        caret: cursor.cur_cursor(),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// The caret rect on the document.
+    pub(crate) fn caret_rect_on_doc(&self, engine_view: &EngineView) -> Option<Aabb> {
+        let session = self.session_stroke(engine_view)?;
+        let stroke = session.stroke.as_ref();
+        let caret_cursor = GraphemeCursor::new(session.caret, stroke.text.len(), true);
+
+        let mut piet_text = piet_cairo::CairoText::new();
+        let caret_line_metric = stroke
+            .text_style
+            .cursor_line_metric(&mut piet_text, stroke.text.clone(), session.caret)
+            .ok()?;
+        let caret_pos = stroke
+            .text_style
+            .cursor_hittest_position(&mut piet_text, stroke.text.clone(), &caret_cursor)
+            .ok()?
+            .point;
+
+        let caret_width = 2.0 / engine_view.camera.total_zoom();
+        Some(stroke.affine.transform_aabb(Aabb::new(
+            Vector2::new(caret_pos.x, caret_line_metric.y_offset),
+            Vector2::new(
+                caret_pos.x + caret_width,
+                caret_line_metric.y_offset + caret_line_metric.height,
+            ),
+        )))
+    }
+
+    #[cfg(feature = "ui")]
+    pub(crate) fn session_stroke_key(&self) -> Option<StrokeKey> {
+        match &self.state {
+            TypewriterState::Modifying { stroke_key, .. } => Some(*stroke_key),
+            _ => None,
+        }
+    }
+
     /// The range of the current selection, if available.
     pub(crate) fn selection_range(&self) -> Option<(Range<usize>, StrokeKey)> {
         if let TypewriterState::Modifying {
@@ -680,81 +895,34 @@ impl Typewriter {
         preferred_pos: Option<Vector2>,
         engine_view: &mut EngineViewMut,
     ) -> WidgetFlags {
+        self.commit_text(text, preferred_pos, false, engine_view)
+    }
+
+    /// Insert text into the session, starting one if necessary.
+    ///
+    /// `merge_history` updates the latest history entry instead of recording a
+    /// new one.
+    fn commit_text(
+        &mut self,
+        text: String,
+        preferred_pos: Option<Vector2>,
+        merge_history: bool,
+        engine_view: &mut EngineViewMut,
+    ) -> WidgetFlags {
+        let mut widget_flags = WidgetFlags::default();
+
         let pos = preferred_pos
             .unwrap_or_else(|| engine_view.camera.viewport().mins + Stroke::IMPORT_OFFSET_DEFAULT);
-        let mut widget_flags = WidgetFlags::default();
-        let text_width = engine_view
-            .config
-            .pens_config
-            .typewriter_config
-            .text_width();
-        let mut text_style = engine_view
-            .config
-            .pens_config
-            .typewriter_config
-            .text_style
-            .clone();
 
         match &mut self.state {
-            TypewriterState::Idle => {
-                let text_len = text.len();
-                text_style.ranged_text_attributes.clear();
-                text_style.set_max_width(Some(text_width));
-                let textstroke = TextStroke::new(text, pos, text_style);
-                let cursor = GraphemeCursor::new(text_len, textstroke.text.len(), true);
-
-                let stroke_key = engine_view
-                    .store
-                    .insert_stroke(Stroke::TextStroke(textstroke), None);
-                engine_view.store.regenerate_rendering_for_stroke(
-                    stroke_key,
-                    engine_view.camera.viewport(),
-                    engine_view.camera.image_scale(),
-                );
-
-                self.state = TypewriterState::Modifying {
-                    modify_state: ModifyState::Idle,
-                    stroke_key,
-                    cursor,
-                    pen_down: false,
-                };
-
-                widget_flags |= engine_view.store.record(Instant::now());
-                widget_flags.store_modified = true;
-                widget_flags.resize = true;
-            }
-            TypewriterState::Start(pos) => {
-                let text_len = text.len();
-                text_style.ranged_text_attributes.clear();
-                text_style.set_max_width(Some(text_width));
-                let textstroke = TextStroke::new(text, *pos, text_style);
-                let cursor = GraphemeCursor::new(text_len, textstroke.text.len(), true);
-
-                let stroke_key = engine_view
-                    .store
-                    .insert_stroke(Stroke::TextStroke(textstroke), None);
-                engine_view.store.regenerate_rendering_for_stroke(
-                    stroke_key,
-                    engine_view.camera.viewport(),
-                    engine_view.camera.image_scale(),
-                );
-
-                self.state = TypewriterState::Modifying {
-                    modify_state: ModifyState::Idle,
-                    stroke_key,
-                    cursor,
-                    pen_down: false,
-                };
-
-                widget_flags |= engine_view.store.record(Instant::now());
-                widget_flags.store_modified = true;
-                widget_flags.resize = true;
+            TypewriterState::Idle | TypewriterState::Start(_) => {
+                widget_flags |= self.start_modifying(text, Some(pos), engine_view);
             }
             TypewriterState::Modifying {
                 modify_state,
                 stroke_key,
                 cursor,
-                ..
+                pen_down,
             } => match modify_state {
                 ModifyState::Selecting {
                     selection_cursor, ..
@@ -784,7 +952,13 @@ impl Typewriter {
                             pen_down: false,
                         };
 
-                        widget_flags |= engine_view.store.record(Instant::now());
+                        widget_flags |= if merge_history {
+                            engine_view
+                                .store
+                                .update_latest_history_entry(Instant::now())
+                        } else {
+                            engine_view.store.record(Instant::now())
+                        };
                         widget_flags.store_modified = true;
                     }
                 }
@@ -803,13 +977,22 @@ impl Typewriter {
                             .document
                             .resize_autoexpand(engine_view.store, engine_view.camera);
 
-                        widget_flags |= engine_view.store.record(Instant::now());
+                        *pen_down = false;
+
+                        widget_flags |= if merge_history {
+                            engine_view
+                                .store
+                                .update_latest_history_entry(Instant::now())
+                        } else {
+                            engine_view.store.record(Instant::now())
+                        };
                         widget_flags.store_modified = true;
                     }
                 }
             },
         }
 
+        self.preedit = None;
         self.reset_blink();
         widget_flags.redraw = true;
 

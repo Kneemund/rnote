@@ -389,6 +389,8 @@ impl RnAppWindow {
         if let Some(enable_text_input) = widget_flags.enable_text_input {
             canvas.enable_text_input(enable_text_input);
         }
+
+        canvas.update_im_cursor_location();
     }
 
     /// Get the active (selected) tab page.

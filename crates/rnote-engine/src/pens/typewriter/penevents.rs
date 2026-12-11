@@ -2,7 +2,7 @@
 use super::{ModifyState, SelectionMode, Typewriter, TypewriterState};
 use crate::engine::EngineViewMut;
 use crate::pens::PenBehaviour;
-use crate::strokes::{Stroke, TextStroke};
+use crate::strokes::Stroke;
 use crate::{DrawableOnDoc, StrokeStore, WidgetFlags};
 use rnote_compose::eventresult::{EventPropagation, EventResult};
 use rnote_compose::penevent::{KeyboardKey, ModifierKey, PenProgress};
@@ -21,6 +21,8 @@ impl Typewriter {
         engine_view: &mut EngineViewMut,
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let mut widget_flags = WidgetFlags::default();
+        // Clicking ends any in-flight composition
+        self.preedit = None;
         let typewriter_bounds = self.bounds_on_doc(&engine_view.as_im());
         let text_width = engine_view
             .config
@@ -104,6 +106,7 @@ impl Typewriter {
                 stroke_key,
                 cursor,
                 pen_down,
+                ..
             } => {
                 match modify_state {
                     ModifyState::Idle => {
@@ -172,6 +175,7 @@ impl Typewriter {
                             } else {
                                 // If we click outside, reset to idle
                                 self.state = TypewriterState::Idle;
+                                self.preedit = None;
                                 progress = PenProgress::Finished;
                             }
                         }
@@ -272,6 +276,7 @@ impl Typewriter {
                             } else {
                                 // If we click outside, reset to idle
                                 self.state = TypewriterState::Idle;
+                                self.preedit = None;
                                 progress = PenProgress::Finished;
                             }
                         }
@@ -398,7 +403,6 @@ impl Typewriter {
                 stroke_key,
                 cursor,
                 pen_down,
-                ..
             } => {
                 *pen_down = false;
 
@@ -522,69 +526,31 @@ impl Typewriter {
         let mut widget_flags = WidgetFlags::default();
         self.pos = None;
 
-        let text_width = engine_view
-            .config
-            .pens_config
-            .typewriter_config
-            .text_width();
-        let mut text_style = engine_view
-            .config
-            .pens_config
-            .typewriter_config
-            .text_style
-            .clone();
-
         let event_result = match &mut self.state {
             TypewriterState::Idle => EventResult {
                 handled: false,
                 propagate: EventPropagation::Proceed,
                 progress: PenProgress::Idle,
             },
-            TypewriterState::Start(pos) => {
+            TypewriterState::Start(_) => {
                 #[cfg(feature = "ui")]
                 super::play_sound(Some(keyboard_key), engine_view.audioplayer);
 
-                match keyboard_key {
-                    KeyboardKey::Unicode(keychar) => {
-                        text_style.ranged_text_attributes.clear();
-                        text_style.set_max_width(Some(text_width));
-                        let textstroke = TextStroke::new(String::from(keychar), *pos, text_style);
-                        let mut cursor = GraphemeCursor::new(0, textstroke.text.len(), true);
+                if let KeyboardKey::Unicode(keychar) = keyboard_key {
+                    widget_flags |=
+                        self.commit_text(String::from(keychar), None, false, engine_view);
 
-                        textstroke.move_cursor_forward(&mut cursor);
-                        let stroke_key = engine_view
-                            .store
-                            .insert_stroke(Stroke::TextStroke(textstroke), None);
-                        widget_flags |= engine_view
-                            .document
-                            .resize_autoexpand(engine_view.store, engine_view.camera);
-                        engine_view.store.regenerate_rendering_for_stroke(
-                            stroke_key,
-                            engine_view.camera.viewport(),
-                            engine_view.camera.image_scale(),
-                        );
-
-                        self.state = TypewriterState::Modifying {
-                            modify_state: ModifyState::Idle,
-                            stroke_key,
-                            cursor,
-                            pen_down: false,
-                        };
-
-                        widget_flags |= engine_view.store.record(Instant::now());
-                        widget_flags.store_modified = true;
-
-                        EventResult {
-                            handled: true,
-                            propagate: EventPropagation::Stop,
-                            progress: PenProgress::InProgress,
-                        }
+                    EventResult {
+                        handled: true,
+                        propagate: EventPropagation::Stop,
+                        progress: PenProgress::InProgress,
                     }
-                    _ => EventResult {
+                } else {
+                    EventResult {
                         handled: false,
                         propagate: EventPropagation::Proceed,
                         progress: PenProgress::InProgress,
-                    },
+                    }
                 }
             }
             TypewriterState::Modifying {
@@ -592,6 +558,7 @@ impl Typewriter {
                 stroke_key,
                 cursor,
                 pen_down,
+                ..
             } => {
                 match modify_state {
                     ModifyState::Idle => {
@@ -1112,165 +1079,45 @@ impl Typewriter {
         engine_view: &mut EngineViewMut,
     ) -> (EventResult<PenProgress>, WidgetFlags) {
         let mut widget_flags = WidgetFlags::default();
-        let text_width = engine_view
-            .config
-            .pens_config
-            .typewriter_config
-            .text_width();
-        let mut text_style = engine_view
-            .config
-            .pens_config
-            .typewriter_config
-            .text_style
-            .clone();
 
         self.pos = None;
         self.reset_blink();
 
-        let event_result = match &mut self.state {
-            TypewriterState::Idle => EventResult {
-                handled: false,
-                propagate: EventPropagation::Proceed,
-                progress: PenProgress::Idle,
-            },
-            TypewriterState::Start(pos) => {
-                #[cfg(feature = "ui")]
-                super::play_sound(None, engine_view.audioplayer);
-
-                text_style.ranged_text_attributes.clear();
-                text_style.set_max_width(Some(text_width));
-                let text_len = text.len();
-                let textstroke = TextStroke::new(text, *pos, text_style);
-                let cursor = GraphemeCursor::new(text_len, text_len, true);
-
-                let stroke_key = engine_view
-                    .store
-                    .insert_stroke(Stroke::TextStroke(textstroke), None);
-                engine_view.store.regenerate_rendering_for_stroke(
-                    stroke_key,
-                    engine_view.camera.viewport(),
-                    engine_view.camera.image_scale(),
-                );
-
-                self.state = TypewriterState::Modifying {
-                    modify_state: ModifyState::Idle,
-                    stroke_key,
-                    cursor,
-                    pen_down: false,
-                };
-
-                widget_flags |= engine_view.store.record(Instant::now());
-                widget_flags.resize = true;
-                widget_flags.store_modified = true;
-
-                EventResult {
-                    handled: true,
-                    propagate: EventPropagation::Stop,
-                    progress: PenProgress::InProgress,
-                }
-            }
-            TypewriterState::Modifying {
-                modify_state,
-                stroke_key,
-                cursor,
-                pen_down,
-            } => {
-                match modify_state {
-                    ModifyState::Idle => {
-                        #[cfg(feature = "ui")]
-                        super::play_sound(None, engine_view.audioplayer);
-
-                        if let Some(Stroke::TextStroke(textstroke)) =
-                            engine_view.store.get_stroke_mut(*stroke_key)
-                        {
-                            textstroke.insert_text_after_cursor(&text, cursor);
-                            engine_view.store.update_geometry_for_stroke(*stroke_key);
-                            engine_view.store.regenerate_rendering_for_stroke(
-                                *stroke_key,
-                                engine_view.camera.viewport(),
-                                engine_view.camera.image_scale(),
-                            );
-                            widget_flags |= engine_view
-                                .document
-                                .resize_autoexpand(engine_view.store, engine_view.camera);
-
-                            *pen_down = false;
-
-                            // only record new history entry if the text contains ascii-whitespace,
-                            // else only update history
-                            if text.contains(char::is_whitespace) {
-                                widget_flags |= engine_view.store.record(Instant::now());
-                            } else {
-                                widget_flags |= engine_view
-                                    .store
-                                    .update_latest_history_entry(Instant::now());
-                            }
-
-                            widget_flags.store_modified = true;
-                        }
-
-                        EventResult {
-                            handled: true,
-                            propagate: EventPropagation::Stop,
-                            progress: PenProgress::InProgress,
-                        }
-                    }
-                    ModifyState::Selecting {
-                        selection_cursor,
-                        finished,
-                        ..
-                    } => {
-                        #[cfg(feature = "ui")]
-                        super::play_sound(None, engine_view.audioplayer);
-
-                        if let Some(Stroke::TextStroke(textstroke)) =
-                            engine_view.store.get_stroke_mut(*stroke_key)
-                        {
-                            textstroke.replace_text_between_selection_cursors(
-                                cursor,
-                                selection_cursor,
-                                text.as_str(),
-                            );
-                            engine_view.store.update_geometry_for_stroke(*stroke_key);
-                            engine_view.store.regenerate_rendering_for_stroke(
-                                *stroke_key,
-                                engine_view.camera.viewport(),
-                                engine_view.camera.image_scale(),
-                            );
-                            widget_flags |= engine_view
-                                .document
-                                .resize_autoexpand(engine_view.store, engine_view.camera);
-
-                            *finished = true;
-
-                            // only record new history entry if the text contains ascii-whitespace,
-                            // else only update history
-                            if text.contains(char::is_whitespace) {
-                                widget_flags |= engine_view.store.record(Instant::now());
-                            } else {
-                                widget_flags |= engine_view
-                                    .store
-                                    .update_latest_history_entry(Instant::now());
-                            }
-                            widget_flags.store_modified = true;
-                        }
-
-                        EventResult {
-                            handled: true,
-                            propagate: EventPropagation::Stop,
-                            progress: PenProgress::InProgress,
-                        }
-                    }
-                    _ => EventResult {
-                        handled: false,
-                        propagate: EventPropagation::Proceed,
-                        progress: PenProgress::InProgress,
-                    },
-                }
-            }
+        // Unhandled modify states must not finalize a composition.
+        let (handled, progress) = match &self.state {
+            TypewriterState::Idle => (false, PenProgress::Idle),
+            TypewriterState::Start(_) => (true, PenProgress::InProgress),
+            TypewriterState::Modifying { modify_state, .. } => (
+                matches!(
+                    modify_state,
+                    ModifyState::Idle | ModifyState::Selecting { .. }
+                ),
+                PenProgress::InProgress,
+            ),
         };
 
-        (event_result, widget_flags)
+        if handled {
+            #[cfg(feature = "ui")]
+            super::play_sound(None, engine_view.audioplayer);
+
+            // only record new history entry if the text contains ascii-whitespace,
+            // else only update history
+            let merge_history = !text.contains(char::is_whitespace);
+            widget_flags |= self.commit_text(text, None, merge_history, engine_view);
+        }
+
+        (
+            EventResult {
+                handled,
+                propagate: if handled {
+                    EventPropagation::Stop
+                } else {
+                    EventPropagation::Proceed
+                },
+                progress,
+            },
+            widget_flags,
+        )
     }
 
     pub(super) fn handle_pen_event_cancel(
@@ -1289,6 +1136,7 @@ impl Typewriter {
             },
             _ => {
                 self.state = TypewriterState::Idle;
+                self.preedit = None;
 
                 EventResult {
                     handled: true,
@@ -1307,7 +1155,7 @@ impl Typewriter {
                 modify_state,
                 stroke_key,
                 cursor,
-                pen_down: _,
+                ..
             } => {
                 if let Some(Stroke::TextStroke(textstroke)) =
                     engine_view.store.get_stroke_mut(*stroke_key)
@@ -1337,7 +1185,7 @@ impl Typewriter {
                 modify_state,
                 stroke_key,
                 cursor,
-                pen_down: _,
+                ..
             } => {
                 if let Some(Stroke::TextStroke(textstroke)) =
                     engine_view.store.get_stroke_mut(*stroke_key)

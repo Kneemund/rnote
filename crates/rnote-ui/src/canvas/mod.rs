@@ -548,6 +548,15 @@ mod imp {
                 }
             ));
 
+            self.key_controller_im_context
+                .connect_preedit_changed(clone!(
+                    #[weak(rename_to=canvas)]
+                    obj,
+                    move |im| {
+                        super::input::handle_imcontext_preedit_changed(&canvas, im);
+                    }
+                ));
+
             // Key controller
             self.key_controller.connect_key_pressed(clone!(
                 #[weak(rename_to=canvas)]
@@ -1015,6 +1024,29 @@ impl RnCanvas {
                 .key_controller_im_context
                 .set_client_widget(None::<&Widget>);
         }
+    }
+
+    /// Inform the IM of the current typewriter caret location.
+    pub(crate) fn update_im_cursor_location(&self) {
+        if !self.imp().text_input_enabled.get() {
+            return;
+        }
+
+        let engine = self.engine_ref();
+        let Some(caret_rect_on_doc) = engine.caret_rect_on_doc() else {
+            return;
+        };
+        let caret_rect_on_surface = engine.camera.transform_bounds(caret_rect_on_doc);
+
+        // Floor the position and round the dimensions up, so the tiny caret rect is always non-empty
+        let x = caret_rect_on_surface.mins[0].floor() as i32;
+        let y = caret_rect_on_surface.mins[1].floor() as i32;
+        let width = (caret_rect_on_surface.maxs[0].ceil() as i32 - x).max(1);
+        let height = (caret_rect_on_surface.maxs[1].ceil() as i32 - y).max(1);
+
+        self.imp()
+            .key_controller_im_context
+            .set_cursor_location(&gdk::Rectangle::new(x, y, width, height));
     }
 
     /// Switches between the regular and the drawing cursor

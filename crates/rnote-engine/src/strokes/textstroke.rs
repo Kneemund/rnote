@@ -583,6 +583,47 @@ impl TextStroke {
         *cursor = GraphemeCursor::new(cursor.cur_cursor() + text.len(), self.text.len(), true);
     }
 
+    /// Returns the stroke with `preedit` inserted or replacing `selection`, and
+    /// the caret offset within it.
+    pub(crate) fn displayed_with_preedit(
+        &self,
+        preedit: &str,
+        preedit_caret: usize,
+        insert_position: usize,
+        selection: Option<Range<usize>>,
+    ) -> (Self, usize) {
+        let mut stroke = self.clone();
+        let (insert_start, insert_end) = match selection {
+            Some(selection) if !selection.is_empty() => (selection.start, selection.end),
+            _ => (insert_position, insert_position),
+        };
+        let insert_start = insert_start.min(stroke.text.len());
+        let insert_end = insert_end.min(stroke.text.len()).max(insert_start);
+
+        let mut insert_cursor = GraphemeCursor::new(insert_start, stroke.text.len(), true);
+        if insert_end > insert_start {
+            let mut end_cursor = GraphemeCursor::new(insert_end, stroke.text.len(), true);
+            stroke.replace_text_between_selection_cursors(
+                &mut insert_cursor,
+                &mut end_cursor,
+                preedit,
+            );
+        } else {
+            stroke.insert_text_after_cursor(preedit, &mut insert_cursor);
+        }
+
+        stroke
+            .text_style
+            .ranged_text_attributes
+            .push(RangedTextAttribute {
+                range: insert_start..insert_start + preedit.len(),
+                attribute: TextAttribute::Underline(true),
+            });
+
+        let caret = insert_start + preedit_caret.min(preedit.len());
+        (stroke, caret)
+    }
+
     pub fn remove_grapheme_before_cursor(&mut self, cursor: &mut GraphemeCursor) {
         if !self.text.is_empty() && self.text.len() >= cursor.cur_cursor() {
             let cur_pos = cursor.cur_cursor();
